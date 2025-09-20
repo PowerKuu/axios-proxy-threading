@@ -9,6 +9,7 @@ const maxRPS = 10
 const target = "https://data.sec.gov/submissions/CIK0000102909.json"
 
 const proxies1: Proxy[] = []
+
 const proxies2: Proxy[] = []
 
 async function testNoProxy() {

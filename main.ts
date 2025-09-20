@@ -26,10 +26,13 @@ type ProxyData = {
     proxy: Proxy
     failedRequests: number
     blacklisted: boolean
+    avgResponseTime: number
+    totalRequests: number
+    totalResponseTime: number
 }
 
 interface ExtendedAxiosRequestConfig extends InternalAxiosRequestConfig {
-    metadata?: { proxyId: string }
+    metadata?: { proxyId: string, startTime: number }
     retryCount?: number
 }
 
@@ -58,7 +61,10 @@ export function axiosProxyRateLimit(client: Axios, {proxies, retriesPerRequest =
         requestsThisSecond: 0,
         proxy: proxy,
         failedRequests: 0,
-        blacklisted: false
+        blacklisted: false,
+        avgResponseTime: 0,
+        totalRequests: 0,
+        totalResponseTime: 0
     }]))
 
     let concurrentRequests = 0
@@ -80,7 +86,7 @@ export function axiosProxyRateLimit(client: Axios, {proxies, retriesPerRequest =
             throw new Error("All proxies have been blacklisted due to too many failed requests. No available proxies remaining.")
         }
 
-        // Get all available proxies and sort by failedRequests first, then by requestsThisSecond
+        // Get all available proxies and sort by failedRequests first, then by speed, then by load
         const availableProxies = Object.values(proxyQueue)
             .filter(proxyData => !proxyData.blacklisted && proxyData.requestsThisSecond < proxyData.proxy.maxRPS)
             .sort((a, b) => {
@@ -88,7 +94,14 @@ export function axiosProxyRateLimit(client: Axios, {proxies, retriesPerRequest =
                 if (a.failedRequests !== b.failedRequests) {
                     return a.failedRequests - b.failedRequests
                 }
-                // Then sort by requestsThisSecond (ascending - less loaded first)
+                // Then sort by avgResponseTime (ascending - faster first)
+                // If no requests yet, treat as fastest (0 response time)
+                const aSpeed = a.totalRequests > 0 ? a.avgResponseTime : 0
+                const bSpeed = b.totalRequests > 0 ? b.avgResponseTime : 0
+                if (aSpeed !== bSpeed) {
+                    return aSpeed - bSpeed
+                }
+                // Finally sort by requestsThisSecond (ascending - less loaded first)
                 return a.requestsThisSecond - b.requestsThisSecond
             })
 
@@ -99,12 +112,19 @@ export function axiosProxyRateLimit(client: Axios, {proxies, retriesPerRequest =
         return selectedProxy
     }
 
-    function updateProxyStats(proxyId: string, success: boolean) {
+    function updateProxyStats(proxyId: string, success: boolean, responseTime?: number) {
         const proxy = proxyQueue[proxyId]
         if (!proxy) return // Safety check
 
         if (!success) proxy.failedRequests++
         else proxy.failedRequests = 0
+
+        // Update response time tracking for successful requests
+        if (success && responseTime !== undefined) {
+            proxy.totalRequests++
+            proxy.totalResponseTime += responseTime
+            proxy.avgResponseTime = proxy.totalResponseTime / proxy.totalRequests
+        }
 
         if (proxy.failedRequests > maxFailedRequestsPerProxy) {
            proxy.blacklisted = true
@@ -122,7 +142,7 @@ export function axiosProxyRateLimit(client: Axios, {proxies, retriesPerRequest =
         concurrentRequests += 1
 
         const proxyId = getProxyId(availableProxy.proxy)
-        config.metadata = { proxyId }
+        config.metadata = { proxyId, startTime: Date.now() }
 
         // Use proxy agent instead of Axios built-in proxy config
         const agent = createProxyAgent(availableProxy.proxy);
@@ -133,12 +153,16 @@ export function axiosProxyRateLimit(client: Axios, {proxies, retriesPerRequest =
     })
 
     client.interceptors.response.use(
-        (response: AxiosResponse) => {   
+        (response: AxiosResponse) => {
             concurrentRequests = Math.max(concurrentRequests - 1, 0)
 
             const config = response.config as ExtendedAxiosRequestConfig
             const proxyId = config.metadata?.proxyId
-            if (proxyId) updateProxyStats(proxyId, true)
+            const startTime = config.metadata?.startTime
+            if (proxyId && startTime) {
+                const responseTime = Date.now() - startTime
+                updateProxyStats(proxyId, true, responseTime)
+            }
             return response
         },
         async (error: AxiosError) => {
